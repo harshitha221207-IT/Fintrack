@@ -1,261 +1,245 @@
 
 const express = require('express');
-const db = require('../database');
+const pool = require('../database-pg');
 const authenticateToken = require('../middleware/authMiddleware');
 
 const router = express.Router();
 
-// Calculate existing expenses for a category and month
-function getExistingSpending(userId, category, month) {
-    const result = db.prepare(`
-        SELECT COALESCE(SUM(amount), 0) AS total
-        FROM transactions
-        WHERE user_id = ?
-        AND type = 'Expense'
-        AND category = ?
-        AND strftime('%Y-%m', created_at, 'localtime') = ?
-    `).get(userId, category, month);
+// Calculate spending for a category and month
+async function getExistingSpending(userId, category, month) {
+    const result = await pool.query(
+        `SELECT COALESCE(SUM(amount), 0) AS total
+         FROM transactions
+         WHERE user_id = $1
+         AND category = $2
+         AND type = 'Expense'
+         AND TO_CHAR(created_at, 'YYYY-MM') = $3`,
+        [userId, category, month]
+    );
 
-    return result.total;
+    return Number(result.rows[0].total);
 }
 
-// Format budget details and generate alerts
+// Format budget response
 function formatBudget(budget) {
-    const limit = budget.limit_minor_units / 100;
-    const spent = budget.spent_minor_units / 100;
-    const remaining = limit - spent;
-    const percentage = limit > 0
-        ? Math.round((spent / limit) * 100)
-        : 0;
+    const limit = Number(budget.limit_minor_units);
+    const spent = Number(budget.spent_minor_units);
+    const remaining = Math.max(0, limit - spent);
+    const percentage = limit > 0 ? (spent / limit) * 100 : 0;
 
-    let alert = 'Within budget';
+    let alert = 'normal';
 
     if (percentage >= 100) {
-        alert = 'Budget exceeded';
+        alert = 'exceeded';
     } else if (percentage >= 80) {
-        alert = 'Warning: 80% of budget used';
+        alert = 'warning';
     }
 
     return {
         id: budget.id,
         month: budget.month,
         category: budget.category,
-        budget_limit: limit,
-        spent: spent,
-        remaining: remaining,
-        percentage_used: percentage,
-        alert: alert
+        budget_limit: limit / 100,
+        spent: spent / 100,
+        remaining: remaining / 100,
+        percentage_used: Number(percentage.toFixed(2)),
+        alert
     };
 }
 
-// Add a new budget
-router.post('/add', authenticateToken, (req, res) => {
+// Add a budget
+router.post('/add', authenticateToken, async (req, res) => {
     try {
         const { month, category, limit } = req.body;
+        const userId = Number(req.user.id);
+        const budgetLimit = Number(limit);
 
-        if (!month || !category || limit === undefined) {
+        if (!month || !/^\d{4}-(0[1-9]|1[0-2])$/.test(month)) {
             return res.status(400).json({
-                message: 'Month, category and limit are required'
+                message: 'Enter a valid month in YYYY-MM format.'
             });
         }
 
-        if (typeof category !== 'string' || !category.trim()) {
+        if (!category || typeof category !== 'string' || !category.trim()) {
             return res.status(400).json({
-                message: 'Category must be a valid non-empty string'
+                message: 'Category is required.'
             });
         }
 
-        if (!/^\d{4}-(0[1-9]|1[0-2])$/.test(month)) {
+        if (!Number.isFinite(budgetLimit) || budgetLimit <= 0 ||
+            !Number.isSafeInteger(Math.round(budgetLimit * 100))) {
             return res.status(400).json({
-                message: 'Month must be in YYYY-MM format'
+                message: 'Enter a valid positive budget limit.'
             });
         }
 
-        const limitInPaise = Math.round(Number(limit) * 100);
+        const limitInPaise = Math.round(budgetLimit * 100);
 
-        if (!Number.isSafeInteger(limitInPaise) || limitInPaise <= 0) {
-            return res.status(400).json({
-                message: 'Budget limit must be a valid positive amount'
-            });
-        }
-
-        // Include expenses recorded before budget creation
-        const existingSpending = getExistingSpending(
-            req.user.id,
+        const spent = await getExistingSpending(
+            userId,
             category.trim(),
             month
         );
 
-        const result = db.prepare(`
-            INSERT INTO budgets
-            (user_id, month, category, limit_minor_units, spent_minor_units)
-            VALUES (?, ?, ?, ?, ?)
-        `).run(
-            req.user.id,
-            month,
-            category.trim(),
-            limitInPaise,
-            existingSpending
+        const result = await pool.query(
+            `INSERT INTO budgets
+             (user_id, month, category, limit_minor_units, spent_minor_units)
+             VALUES ($1, $2, $3, $4, $5)
+             RETURNING *`,
+            [userId, month, category.trim(), limitInPaise, spent]
         );
 
-        const budget = db.prepare(`
-            SELECT * FROM budgets WHERE id = ?
-        `).get(result.lastInsertRowid);
-
-        res.status(201).json({
-            message: 'Budget created successfully!',
-            budget: formatBudget(budget)
+        return res.status(201).json({
+            message: 'Budget added successfully!',
+            budget: formatBudget(result.rows[0])
         });
 
     } catch (error) {
-        if (error.code === 'SQLITE_CONSTRAINT_UNIQUE') {
+        if (error.code === '23505') {
             return res.status(409).json({
-                message: 'A budget already exists for this category and month'
+                message: 'A budget already exists for this category and month.'
             });
         }
 
         console.error('Add budget error:', error);
-        res.status(500).json({
-            message: 'Something went wrong while creating the budget'
+        return res.status(500).json({
+            message: 'Server error while adding budget.'
         });
     }
 });
 
-// View all budgets for the logged-in user
-router.get('/all', authenticateToken, (req, res) => {
+// Get all budgets
+router.get('/all', authenticateToken, async (req, res) => {
     try {
-        const budgets = db.prepare(`
-            SELECT *
-            FROM budgets
-            WHERE user_id = ?
-            ORDER BY month DESC, category ASC
-        `).all(req.user.id);
+        const result = await pool.query(
+            `SELECT *
+             FROM budgets
+             WHERE user_id = $1
+             ORDER BY month DESC, category ASC`,
+            [Number(req.user.id)]
+        );
 
-        res.status(200).json({
-            message: 'Budgets fetched successfully!',
-            count: budgets.length,
-            budgets: budgets.map(formatBudget)
+        return res.json({
+            budgets: result.rows.map(formatBudget)
         });
 
     } catch (error) {
-        console.error('Fetch budgets error:', error);
-        res.status(500).json({
-            message: 'Something went wrong while fetching budgets'
+        console.error('Get budgets error:', error);
+        return res.status(500).json({
+            message: 'Server error while fetching budgets.'
         });
     }
 });
 
 // Update a budget
-router.put('/update/:id', authenticateToken, (req, res) => {
+router.put('/update/:id', authenticateToken, async (req, res) => {
     try {
+        const budgetId = Number(req.params.id);
+        const userId = Number(req.user.id);
         const { month, category, limit } = req.body;
+        const budgetLimit = Number(limit);
 
-        if (!month || !category || limit === undefined) {
+        if (!Number.isInteger(budgetId) || budgetId <= 0) {
             return res.status(400).json({
-                message: 'Month, category and limit are required'
+                message: 'Invalid budget ID.'
             });
         }
 
-        if (typeof category !== 'string' || !category.trim()) {
+        if (!month || !/^\d{4}-(0[1-9]|1[0-2])$/.test(month)) {
             return res.status(400).json({
-                message: 'Category must be a valid non-empty string'
+                message: 'Enter a valid month in YYYY-MM format.'
             });
         }
 
-        if (!/^\d{4}-(0[1-9]|1[0-2])$/.test(month)) {
+        if (!category || typeof category !== 'string' || !category.trim()) {
             return res.status(400).json({
-                message: 'Month must be in YYYY-MM format'
+                message: 'Category is required.'
             });
         }
 
-        const limitInPaise = Math.round(Number(limit) * 100);
-
-        if (!Number.isSafeInteger(limitInPaise) || limitInPaise <= 0) {
+        if (!Number.isFinite(budgetLimit) || budgetLimit <= 0 ||
+            !Number.isSafeInteger(Math.round(budgetLimit * 100))) {
             return res.status(400).json({
-                message: 'Budget limit must be a valid positive amount'
+                message: 'Enter a valid positive budget limit.'
             });
         }
 
-        const existingBudget = db.prepare(`
-            SELECT id
-            FROM budgets
-            WHERE id = ? AND user_id = ?
-        `).get(req.params.id, req.user.id);
+        const categoryName = category.trim();
+        const limitInPaise = Math.round(budgetLimit * 100);
 
-        if (!existingBudget) {
-            return res.status(404).json({
-                message: 'Budget not found'
-            });
-        }
-
-        // Recalculate spending for the updated month and category
-        const existingSpending = getExistingSpending(
-            req.user.id,
-            category.trim(),
+        const spent = await getExistingSpending(
+            userId,
+            categoryName,
             month
         );
 
-        db.prepare(`
-            UPDATE budgets
-            SET month = ?,
-                category = ?,
-                limit_minor_units = ?,
-                spent_minor_units = ?
-            WHERE id = ? AND user_id = ?
-        `).run(
-            month,
-            category.trim(),
-            limitInPaise,
-            existingSpending,
-            req.params.id,
-            req.user.id
+        const result = await pool.query(
+            `UPDATE budgets
+             SET month = $1,
+                 category = $2,
+                 limit_minor_units = $3,
+                 spent_minor_units = $4
+             WHERE id = $5 AND user_id = $6
+             RETURNING *`,
+            [month, categoryName, limitInPaise, spent, budgetId, userId]
         );
 
-        const updatedBudget = db.prepare(`
-            SELECT * FROM budgets WHERE id = ?
-        `).get(req.params.id);
+        if (result.rowCount === 0) {
+            return res.status(404).json({
+                message: 'Budget not found.'
+            });
+        }
 
-        res.status(200).json({
+        return res.json({
             message: 'Budget updated successfully!',
-            budget: formatBudget(updatedBudget)
+            budget: formatBudget(result.rows[0])
         });
 
     } catch (error) {
-        if (error.code === 'SQLITE_CONSTRAINT_UNIQUE') {
+        if (error.code === '23505') {
             return res.status(409).json({
-                message: 'A budget already exists for this category and month'
+                message: 'A budget already exists for this category and month.'
             });
         }
 
         console.error('Update budget error:', error);
-        res.status(500).json({
-            message: 'Something went wrong while updating the budget'
+        return res.status(500).json({
+            message: 'Server error while updating budget.'
         });
     }
 });
 
 // Delete a budget
-router.delete('/delete/:id', authenticateToken, (req, res) => {
+router.delete('/delete/:id', authenticateToken, async (req, res) => {
     try {
-        const result = db.prepare(`
-            DELETE FROM budgets
-            WHERE id = ? AND user_id = ?
-        `).run(req.params.id, req.user.id);
+        const budgetId = Number(req.params.id);
 
-        if (result.changes === 0) {
-            return res.status(404).json({
-                message: 'Budget not found'
+        if (!Number.isInteger(budgetId) || budgetId <= 0) {
+            return res.status(400).json({
+                message: 'Invalid budget ID.'
             });
         }
 
-        res.status(200).json({
+        const result = await pool.query(
+            `DELETE FROM budgets
+             WHERE id = $1 AND user_id = $2`,
+            [budgetId, Number(req.user.id)]
+        );
+
+        if (result.rowCount === 0) {
+            return res.status(404).json({
+                message: 'Budget not found.'
+            });
+        }
+
+        return res.json({
             message: 'Budget deleted successfully!'
         });
 
     } catch (error) {
         console.error('Delete budget error:', error);
-        res.status(500).json({
-            message: 'Something went wrong while deleting the budget'
+        return res.status(500).json({
+            message: 'Server error while deleting budget.'
         });
     }
 });

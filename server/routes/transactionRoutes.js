@@ -1,7 +1,8 @@
 
 const express = require('express');
-const db = require('../database');
+const pool = require('../database-pg');
 const authenticateToken = require('../middleware/authMiddleware');
+
 const {
     checkTransactionRisk,
     recordAudit
@@ -9,44 +10,62 @@ const {
 
 const router = express.Router();
 
-// Update monthly budget spending
-function updateBudgetSpending(userId, transactionId, category, amountInPaise) {
-    const transaction = db.prepare(`
-        SELECT strftime('%Y-%m', created_at, 'localtime') AS month
-        FROM transactions
-        WHERE id = ? AND user_id = ?
-    `).get(transactionId, userId);
+// UPDATE MONTHLY BUDGET SPENDING
+async function updateBudgetSpending(
+    client,
+    userId,
+    transactionId,
+    category,
+    amountInPaise
+) {
+    const transaction = await client.query(
+        `SELECT TO_CHAR(created_at, 'YYYY-MM') AS month
+         FROM transactions
+         WHERE id = $1 AND user_id = $2`,
+        [transactionId, userId]
+    );
 
-    if (!transaction) return;
+    if (!transaction.rows[0]) return;
 
-    db.prepare(`
-        UPDATE budgets
-        SET spent_minor_units = MAX(0, spent_minor_units + ?)
-        WHERE user_id = ?
-        AND month = ?
-        AND category = ?
-    `).run(
-        amountInPaise,
-        userId,
-        transaction.month,
-        category
+    await client.query(
+        `UPDATE budgets
+         SET spent_minor_units =
+             GREATEST(0, spent_minor_units + $1)
+         WHERE user_id = $2
+         AND month = $3
+         AND category = $4`,
+        [
+            amountInPaise,
+            userId,
+            transaction.rows[0].month,
+            category
+        ]
     );
 }
 
-// Convert stored paise amounts to rupees
+// FORMAT TRANSACTION
 function formatTransaction(transaction) {
     return {
         ...transaction,
-        amount: transaction.amount / 100
+        id: Number(transaction.id),
+        user_id: Number(transaction.user_id),
+        amount: Number(transaction.amount) / 100,
+        reversal_of: transaction.reversal_of === null
+            ? null
+            : Number(transaction.reversal_of)
     };
 }
+
 
 // --------------------------------------------------
 // ADD TRANSACTION
 // POST /api/transactions/add
 // --------------------------------------------------
 
-router.post('/add', authenticateToken, (req, res) => {
+router.post('/add', authenticateToken, async (req, res) => {
+    const client = await pool.connect();
+    let inTransaction = false;
+
     try {
         const { type, category, amount, description } = req.body;
         const userId = req.user.id;
@@ -97,122 +116,135 @@ router.post('/add', authenticateToken, (req, res) => {
             });
         }
 
-        const wallet = db.prepare(`
-            SELECT * FROM wallets WHERE user_id = ?
-        `).get(userId);
+        await client.query('BEGIN');
+        inTransaction = true;
+
+        const walletResult = await client.query(
+            `SELECT * FROM wallets
+             WHERE user_id = $1
+             FOR UPDATE`,
+            [userId]
+        );
+
+        const wallet = walletResult.rows[0];
 
         if (!wallet) {
-            return res.status(404).json({
-                message: 'Wallet not found.'
-            });
+            throw new Error('WALLET_NOT_FOUND');
         }
 
-        const addTransaction = db.transaction(() => {
-            let newBalance;
+        const currentBalance = Number(wallet.balance);
 
-            if (type === 'Income') {
-                newBalance = wallet.balance + amountInPaise;
+        let newBalance;
 
-                if (!Number.isSafeInteger(newBalance)) {
-                    throw new Error('BALANCE_OVERFLOW');
-                }
+        if (type === 'Income') {
+            newBalance = currentBalance + amountInPaise;
+        } else {
+            newBalance = currentBalance - amountInPaise;
 
-                db.prepare(`
-                    UPDATE wallets
-                    SET balance = ?
-                    WHERE user_id = ?
-                `).run(newBalance, userId);
-
-            } else {
-                newBalance = wallet.balance - amountInPaise;
-
-                if (newBalance < 0) {
-                    throw new Error('INSUFFICIENT_BALANCE');
-                }
-
-                db.prepare(`
-                    UPDATE wallets
-                    SET balance = ?
-                    WHERE user_id = ?
-                `).run(newBalance, userId);
+            if (newBalance < 0) {
+                throw new Error('INSUFFICIENT_BALANCE');
             }
+        }
 
-            const result = db.prepare(`
-                INSERT INTO transactions
-                (user_id, type, category, amount, description)
-                VALUES (?, ?, ?, ?, ?)
-            `).run(
+        if (!Number.isSafeInteger(newBalance)) {
+            throw new Error('BALANCE_OVERFLOW');
+        }
+
+        await client.query(
+            `UPDATE wallets
+             SET balance = $1
+             WHERE user_id = $2`,
+            [newBalance, userId]
+        );
+
+        const result = await client.query(
+            `INSERT INTO transactions
+             (user_id, type, category, amount, description)
+             VALUES ($1, $2, $3, $4, $5)
+             RETURNING id`,
+            [
                 userId,
                 type,
                 category.trim(),
                 amountInPaise,
                 description ? description.trim() : null
-            );
+            ]
+        );
 
-            const transactionId = Number(result.lastInsertRowid);
+        const transactionId = Number(result.rows[0].id);
 
-            db.prepare(`
-                INSERT INTO wallet_ledger
-                (wallet_id, transaction_id, entry_type,
-                 amount, balance_after, description)
-                VALUES (?, ?, ?, ?, ?, ?)
-            `).run(
+        await client.query(
+            `INSERT INTO wallet_ledger
+             (wallet_id, transaction_id, entry_type,
+              amount, balance_after, description)
+             VALUES ($1, $2, $3, $4, $5, $6)`,
+            [
                 wallet.id,
                 transactionId,
                 type === 'Income' ? 'credit' : 'debit',
                 amountInPaise,
                 newBalance,
                 description ? description.trim() : category.trim()
-            );
+            ]
+        );
 
-            if (type === 'Expense') {
-                updateBudgetSpending(
-                    userId,
-                    transactionId,
-                    category.trim(),
-                    amountInPaise
-                );
-            }
-
-            return {
+        if (type === 'Expense') {
+            await updateBudgetSpending(
+                client,
+                userId,
                 transactionId,
-                newBalance
-            };
-        });
+                category.trim(),
+                amountInPaise
+            );
+        }
 
-        const result = addTransaction();
+        await client.query('COMMIT');
+        inTransaction = false;
 
-        // Security checks after successful transaction
         let riskFlags = [];
 
         try {
-            riskFlags = checkTransactionRisk(
-                result.transactionId,
+            riskFlags = await checkTransactionRisk(
+                transactionId,
                 userId,
                 amountInPaise
             );
 
-            recordAudit(
+            await recordAudit(
                 userId,
                 'TRANSACTION_CREATED',
                 'transaction',
-                result.transactionId
+                transactionId
             );
+
         } catch (securityError) {
-            console.error('Transaction security logging error:', securityError);
+            console.error(
+                'Transaction security logging error:',
+                securityError
+            );
         }
 
         return res.status(201).json({
             message: 'Transaction added successfully!',
-            transactionId: result.transactionId,
+            transactionId,
             amount,
-            balance: result.newBalance / 100,
+            balance: newBalance / 100,
             currency: 'INR',
             riskFlags,
             flagged: riskFlags.length > 0
         });
 
     } catch (error) {
+        if (inTransaction) {
+            await client.query('ROLLBACK');
+        }
+
+        if (error.message === 'WALLET_NOT_FOUND') {
+            return res.status(404).json({
+                message: 'Wallet not found.'
+            });
+        }
+
         if (error.message === 'INSUFFICIENT_BALANCE') {
             return res.status(400).json({
                 message: 'Insufficient wallet balance.'
@@ -230,6 +262,9 @@ router.post('/add', authenticateToken, (req, res) => {
         return res.status(500).json({
             message: 'Something went wrong while adding the transaction.'
         });
+
+    } finally {
+        client.release();
     }
 });
 
@@ -239,7 +274,7 @@ router.post('/add', authenticateToken, (req, res) => {
 // GET /api/transactions/all
 // --------------------------------------------------
 
-router.get('/all', authenticateToken, (req, res) => {
+router.get('/all', authenticateToken, async (req, res) => {
     try {
         const userId = req.user.id;
 
@@ -263,43 +298,51 @@ router.get('/all', authenticateToken, (req, res) => {
             });
         }
 
-        const conditions = ['user_id = ?'];
+        const conditions = ['user_id = $1'];
         const parameters = [userId];
 
         if (type) {
-            conditions.push('type = ?');
             parameters.push(type);
+            conditions.push(`type = $${parameters.length}`);
         }
 
         if (category) {
-            conditions.push('category = ?');
             parameters.push(category);
+            conditions.push(`category = $${parameters.length}`);
         }
 
         if (search) {
-            conditions.push('(category LIKE ? OR description LIKE ?)');
-            parameters.push(`%${search}%`, `%${search}%`);
+            parameters.push(`%${search}%`);
+            const searchIndex = parameters.length;
+
+            conditions.push(
+                `(category ILIKE $${searchIndex}
+                  OR description ILIKE $${searchIndex})`
+            );
         }
 
         const whereClause = conditions.join(' AND ');
 
-        const countResult = db.prepare(`
-            SELECT COUNT(*) AS total
-            FROM transactions
-            WHERE ${whereClause}
-        `).get(...parameters);
+        const countResult = await pool.query(
+            `SELECT COUNT(*)::int AS total
+             FROM transactions
+             WHERE ${whereClause}`,
+            parameters
+        );
 
-        const total = countResult.total;
+        const total = countResult.rows[0].total;
         const totalPages = Math.ceil(total / limit);
         const offset = (page - 1) * limit;
 
-        const transactions = db.prepare(`
-            SELECT *
-            FROM transactions
-            WHERE ${whereClause}
-            ORDER BY created_at DESC, id DESC
-            LIMIT ? OFFSET ?
-        `).all(...parameters, limit, offset);
+        const result = await pool.query(
+            `SELECT *
+             FROM transactions
+             WHERE ${whereClause}
+             ORDER BY created_at DESC, id DESC
+             LIMIT $${parameters.length + 1}
+             OFFSET $${parameters.length + 2}`,
+            [...parameters, limit, offset]
+        );
 
         return res.status(200).json({
             message: 'Transactions fetched successfully!',
@@ -309,7 +352,7 @@ router.get('/all', authenticateToken, (req, res) => {
                 limit,
                 totalPages
             },
-            transactions: transactions.map(formatTransaction)
+            transactions: result.rows.map(formatTransaction)
         });
 
     } catch (error) {
@@ -327,26 +370,27 @@ router.get('/all', authenticateToken, (req, res) => {
 // GET /api/transactions/summary
 // --------------------------------------------------
 
-router.get('/summary', authenticateToken, (req, res) => {
+router.get('/summary', authenticateToken, async (req, res) => {
     try {
-        const summary = db.prepare(`
-            SELECT
+        const result = await pool.query(
+            `SELECT
                 COALESCE(
                     SUM(CASE WHEN type = 'Income' THEN amount ELSE 0 END),
                     0
-                ) AS totalIncome,
+                ) AS "totalIncome",
 
                 COALESCE(
                     SUM(CASE WHEN type = 'Expense' THEN amount ELSE 0 END),
                     0
-                ) AS totalExpenses
+                ) AS "totalExpenses"
 
-            FROM transactions
-            WHERE user_id = ?
-        `).get(req.user.id);
+             FROM transactions
+             WHERE user_id = $1`,
+            [req.user.id]
+        );
 
-        const totalIncome = summary.totalIncome;
-        const totalExpenses = summary.totalExpenses;
+        const totalIncome = Number(result.rows[0].totalIncome);
+        const totalExpenses = Number(result.rows[0].totalExpenses);
 
         return res.status(200).json({
             message: 'Financial summary fetched successfully!',
@@ -371,7 +415,10 @@ router.get('/summary', authenticateToken, (req, res) => {
 // POST /api/transactions/reverse/:id
 // --------------------------------------------------
 
-router.post('/reverse/:id', authenticateToken, (req, res) => {
+router.post('/reverse/:id', authenticateToken, async (req, res) => {
+    const client = await pool.connect();
+    let inTransaction = false;
+
     try {
         const transactionId = Number(req.params.id);
         const userId = req.user.id;
@@ -382,137 +429,135 @@ router.post('/reverse/:id', authenticateToken, (req, res) => {
             });
         }
 
-        const original = db.prepare(`
-            SELECT *
-            FROM transactions
-            WHERE id = ? AND user_id = ?
-        `).get(transactionId, userId);
+        await client.query('BEGIN');
+        inTransaction = true;
+
+        const originalResult = await client.query(
+            `SELECT *
+             FROM transactions
+             WHERE id = $1 AND user_id = $2
+             FOR UPDATE`,
+            [transactionId, userId]
+        );
+
+        const original = originalResult.rows[0];
 
         if (!original) {
-            return res.status(404).json({
-                message: 'Transaction not found.'
-            });
+            throw new Error('TRANSACTION_NOT_FOUND');
         }
 
-        if (
-            original.reversal_of !== null &&
-            original.reversal_of !== undefined
-        ) {
-            return res.status(400).json({
-                message: 'A reversal transaction cannot be reversed.'
-            });
+        if (original.reversal_of !== null) {
+            throw new Error('REVERSAL_CANNOT_BE_REVERSED');
         }
 
         if (original.category === 'Money Transfer') {
-            return res.status(400).json({
-                message: 'Money transfers must be reversed through the transfer reversal process.'
-            });
+            throw new Error('TRANSFER_CANNOT_BE_REVERSED');
         }
 
-        const existingReversal = db.prepare(`
-            SELECT id
-            FROM transactions
-            WHERE reversal_of = ?
-        `).get(transactionId);
+        const existingReversal = await client.query(
+            `SELECT id
+             FROM transactions
+             WHERE reversal_of = $1`,
+            [transactionId]
+        );
 
-        if (existingReversal) {
-            return res.status(409).json({
-                message: 'This transaction has already been reversed.',
-                reversalTransactionId: existingReversal.id
-            });
+        if (existingReversal.rows.length > 0) {
+            throw new Error('ALREADY_REVERSED');
         }
 
-        const wallet = db.prepare(`
-            SELECT * FROM wallets WHERE user_id = ?
-        `).get(userId);
+        const walletResult = await client.query(
+            `SELECT *
+             FROM wallets
+             WHERE user_id = $1
+             FOR UPDATE`,
+            [userId]
+        );
+
+        const wallet = walletResult.rows[0];
 
         if (!wallet) {
-            return res.status(404).json({
-                message: 'Wallet not found.'
-            });
+            throw new Error('WALLET_NOT_FOUND');
         }
 
-        const amountInPaise = original.amount;
+        const amountInPaise = Number(original.amount);
 
         const balanceChange = original.type === 'Income'
             ? -amountInPaise
             : amountInPaise;
 
-        const newBalance = wallet.balance + balanceChange;
+        const currentBalance = Number(wallet.balance);
+        const newBalance = currentBalance + balanceChange;
 
         if (!Number.isSafeInteger(newBalance) || newBalance < 0) {
-            return res.status(400).json({
-                message: 'Insufficient wallet balance to reverse this transaction.'
-            });
+            throw new Error('INSUFFICIENT_REVERSAL_BALANCE');
         }
 
-        const reverseTransaction = db.transaction(() => {
-            const walletUpdate = db.prepare(`
-                UPDATE wallets
-                SET balance = ?
-                WHERE user_id = ? AND balance = ?
-            `).run(newBalance, userId, wallet.balance);
+        await client.query(
+            `UPDATE wallets
+             SET balance = $1
+             WHERE id = $2`,
+            [newBalance, wallet.id]
+        );
 
-            if (walletUpdate.changes === 0) {
-                throw new Error('WALLET_UPDATE_FAILED');
-            }
+        const reversalType = original.type === 'Income'
+            ? 'Expense'
+            : 'Income';
 
-            const reversalType = original.type === 'Income'
-                ? 'Expense'
-                : 'Income';
-
-            const reversalResult = db.prepare(`
-                INSERT INTO transactions
-                (user_id, type, category, amount, description, reversal_of)
-                VALUES (?, ?, ?, ?, ?, ?)
-            `).run(
+        const reversalResult = await client.query(
+            `INSERT INTO transactions
+             (user_id, type, category, amount, description, reversal_of)
+             VALUES ($1, $2, $3, $4, $5, $6)
+             RETURNING id`,
+            [
                 userId,
                 reversalType,
                 original.category,
                 amountInPaise,
                 `Reversal of transaction #${transactionId}`,
                 transactionId
-            );
+            ]
+        );
 
-            const reversalId = Number(reversalResult.lastInsertRowid);
+        const reversalId = Number(reversalResult.rows[0].id);
 
-            db.prepare(`
-                INSERT INTO wallet_ledger
-                (wallet_id, transaction_id, entry_type,
-                 amount, balance_after, description)
-                VALUES (?, ?, ?, ?, ?, ?)
-            `).run(
+        await client.query(
+            `INSERT INTO wallet_ledger
+             (wallet_id, transaction_id, entry_type,
+              amount, balance_after, description)
+             VALUES ($1, $2, $3, $4, $5, $6)`,
+            [
                 wallet.id,
                 reversalId,
                 reversalType === 'Income' ? 'credit' : 'debit',
                 amountInPaise,
                 newBalance,
                 `Reversal of transaction #${transactionId}`
+            ]
+        );
+
+        if (original.type === 'Expense') {
+            await updateBudgetSpending(
+                client,
+                userId,
+                transactionId,
+                original.category,
+                -amountInPaise
             );
+        } else {
+            await updateBudgetSpending(
+                client,
+                userId,
+                reversalId,
+                original.category,
+                amountInPaise
+            );
+        }
 
-            if (original.type === 'Expense') {
-                updateBudgetSpending(
-                    userId,
-                    transactionId,
-                    original.category,
-                    -amountInPaise
-                );
-            } else {
-                updateBudgetSpending(
-                    userId,
-                    reversalId,
-                    original.category,
-                    amountInPaise
-                );
-            }
-
-            return reversalId;
-        });
-
-        const reversalId = reverseTransaction();
+        await client.query('COMMIT');
+        inTransaction = false;
 
         try {
-            recordAudit(
+            await recordAudit(
                 userId,
                 'TRANSACTION_REVERSED',
                 'transaction',
@@ -532,15 +577,49 @@ router.post('/reverse/:id', authenticateToken, (req, res) => {
         });
 
     } catch (error) {
-        if (error.code === 'SQLITE_CONSTRAINT_UNIQUE') {
+        if (inTransaction) {
+            await client.query('ROLLBACK');
+        }
+
+        if (error.code === '23505') {
             return res.status(409).json({
                 message: 'This transaction has already been reversed.'
             });
         }
 
-        if (error.message === 'WALLET_UPDATE_FAILED') {
+        if (error.message === 'TRANSACTION_NOT_FOUND') {
+            return res.status(404).json({
+                message: 'Transaction not found.'
+            });
+        }
+
+        if (error.message === 'REVERSAL_CANNOT_BE_REVERSED') {
+            return res.status(400).json({
+                message: 'A reversal transaction cannot be reversed.'
+            });
+        }
+
+        if (error.message === 'TRANSFER_CANNOT_BE_REVERSED') {
+            return res.status(400).json({
+                message: 'Money transfers must be reversed through the transfer reversal process.'
+            });
+        }
+
+        if (error.message === 'ALREADY_REVERSED') {
             return res.status(409).json({
-                message: 'Wallet changed during reversal. Please try again.'
+                message: 'This transaction has already been reversed.'
+            });
+        }
+
+        if (error.message === 'WALLET_NOT_FOUND') {
+            return res.status(404).json({
+                message: 'Wallet not found.'
+            });
+        }
+
+        if (error.message === 'INSUFFICIENT_REVERSAL_BALANCE') {
+            return res.status(400).json({
+                message: 'Insufficient wallet balance to reverse this transaction.'
             });
         }
 
@@ -549,6 +628,9 @@ router.post('/reverse/:id', authenticateToken, (req, res) => {
         return res.status(500).json({
             message: 'Something went wrong while reversing the transaction.'
         });
+
+    } finally {
+        client.release();
     }
 });
 

@@ -1,21 +1,18 @@
 
 const express = require('express');
-const db = require('../database');
+const pool = require('../database-pg');
 const authenticateToken = require('../middleware/authMiddleware');
 const requireRole = require('../middleware/roleMiddleware');
 const { recordAudit } = require('../utils/securityLogger');
 
 const router = express.Router();
 
-// --------------------------------------------------
 // 1. CUSTOMER: CREATE A SUPPORT CASE
-// POST /api/support/cases
-// --------------------------------------------------
 router.post(
     '/cases',
     authenticateToken,
     requireRole('customer'),
-    (req, res) => {
+    async (req, res) => {
         try {
             const { subject, description, priority = 'medium' } = req.body;
 
@@ -36,51 +33,52 @@ router.post(
                 });
             }
 
-            const result = db.prepare(`
-                INSERT INTO support_cases
-                (customer_id, subject, description, priority)
-                VALUES (?, ?, ?, ?)
-            `).run(
-                req.currentUser.id,
-                subject.trim(),
-                description.trim(),
-                priority
+            const result = await pool.query(
+                `INSERT INTO support_cases
+                 (customer_id, subject, description, priority)
+                 VALUES ($1, $2, $3, $4)
+                 RETURNING id, status`,
+                [
+                    req.currentUser.id,
+                    subject.trim(),
+                    description.trim(),
+                    priority
+                ]
             );
 
-            recordAudit(
+            const newCase = result.rows[0];
+
+            await recordAudit(
                 req.currentUser.id,
                 'SUPPORT_CASE_CREATED',
                 'support_case',
-                result.lastInsertRowid
+                newCase.id
             );
 
-            res.status(201).json({
+            return res.status(201).json({
                 message: 'Support case created successfully!',
-                caseId: result.lastInsertRowid,
-                status: 'open'
+                caseId: Number(newCase.id),
+                status: newCase.status
             });
 
         } catch (error) {
-            console.error(error);
-            res.status(500).json({
+            console.error('Create support case error:', error);
+            return res.status(500).json({
                 message: 'Unable to create support case'
             });
         }
     }
 );
 
-// --------------------------------------------------
 // 2. CUSTOMER: VIEW THEIR OWN CASES
-// GET /api/support/cases/mine
-// --------------------------------------------------
 router.get(
     '/cases/mine',
     authenticateToken,
     requireRole('customer'),
-    (req, res) => {
+    async (req, res) => {
         try {
-            const cases = db.prepare(`
-                SELECT
+            const result = await pool.query(
+                `SELECT
                     id,
                     subject,
                     description,
@@ -89,135 +87,150 @@ router.get(
                     assigned_to,
                     created_at,
                     updated_at
-                FROM support_cases
-                WHERE customer_id = ?
-                ORDER BY created_at DESC
-            `).all(req.currentUser.id);
+                 FROM support_cases
+                 WHERE customer_id = $1
+                 ORDER BY created_at DESC`,
+                [req.currentUser.id]
+            );
 
-            res.json({
+            return res.json({
                 message: 'Your support cases fetched successfully!',
-                count: cases.length,
-                cases
+                count: result.rows.length,
+                cases: result.rows
             });
 
         } catch (error) {
-            console.error(error);
-            res.status(500).json({
+            console.error('Fetch customer cases error:', error);
+            return res.status(500).json({
                 message: 'Unable to fetch your support cases'
             });
         }
     }
 );
 
-// --------------------------------------------------
-// SUPPORT EXECUTIVE ROUTES
-// --------------------------------------------------
-
-// 3. View customers
+// 3. SUPPORT EXECUTIVE: VIEW CUSTOMERS
 router.get(
     '/customers',
     authenticateToken,
     requireRole('support_executive'),
-    (req, res) => {
+    async (req, res) => {
         try {
-            const customers = db.prepare(`
-                SELECT id, name, email, created_at
-                FROM users
-                WHERE role = 'customer'
-                ORDER BY id DESC
-            `).all();
+            const result = await pool.query(
+                `SELECT id, name, email, created_at
+                 FROM users
+                 WHERE role = 'customer'
+                 ORDER BY id DESC`
+            );
 
-            recordAudit(
+            await recordAudit(
                 req.currentUser.id,
                 'CUSTOMER_LIST_VIEWED',
                 'user',
                 null
             );
 
-            res.json({
+            return res.json({
                 message: 'Customers fetched successfully!',
-                count: customers.length,
-                customers
+                count: result.rows.length,
+                customers: result.rows
             });
 
         } catch (error) {
-            console.error(error);
-            res.status(500).json({
+            console.error('Fetch customers error:', error);
+            return res.status(500).json({
                 message: 'Unable to fetch customers'
             });
         }
     }
 );
 
-// 4. View transaction references
+// 4. SUPPORT EXECUTIVE: VIEW TRANSACTION REFERENCES
 router.get(
     '/transactions',
     authenticateToken,
     requireRole('support_executive'),
-    (req, res) => {
+    async (req, res) => {
         try {
-            const transactions = db.prepare(`
-                SELECT
+            const result = await pool.query(
+                `SELECT
                     t.id,
                     t.user_id,
                     u.name AS customer_name,
                     t.type,
                     t.category,
-                    t.amount / 100.0 AS amount,
+                    t.amount,
                     t.description,
                     t.created_at,
                     t.reversal_of
-                FROM transactions t
-                JOIN users u ON t.user_id = u.id
-                ORDER BY t.created_at DESC
-                LIMIT 200
-            `).all();
+                 FROM transactions t
+                 JOIN users u ON t.user_id = u.id
+                 ORDER BY t.created_at DESC
+                 LIMIT 200`
+            );
 
-            recordAudit(
+            const transactions = result.rows.map(transaction => ({
+                ...transaction,
+                id: Number(transaction.id),
+                user_id: Number(transaction.user_id),
+                amount: Number(transaction.amount) / 100
+            }));
+
+            await recordAudit(
                 req.currentUser.id,
                 'TRANSACTION_LIST_VIEWED',
                 'transaction',
                 null
             );
 
-            res.json({
+            return res.json({
                 message: 'Transaction references fetched successfully!',
                 count: transactions.length,
                 transactions
             });
 
         } catch (error) {
-            console.error(error);
-            res.status(500).json({
+            console.error('Fetch transactions error:', error);
+            return res.status(500).json({
                 message: 'Unable to fetch transactions'
             });
         }
     }
 );
 
-// 5. View one transaction reference
+// 5. SUPPORT EXECUTIVE: VIEW ONE TRANSACTION REFERENCE
 router.get(
     '/transactions/:id',
     authenticateToken,
     requireRole('support_executive'),
-    (req, res) => {
+    async (req, res) => {
         try {
-            const transaction = db.prepare(`
-                SELECT
+            const transactionId = Number(req.params.id);
+
+            if (!Number.isInteger(transactionId) || transactionId <= 0) {
+                return res.status(400).json({
+                    message: 'Invalid transaction ID'
+                });
+            }
+
+            const result = await pool.query(
+                `SELECT
                     t.id,
                     t.user_id,
                     u.name AS customer_name,
                     u.email AS customer_email,
                     t.type,
                     t.category,
-                    t.amount / 100.0 AS amount,
+                    t.amount,
                     t.description,
                     t.created_at,
                     t.reversal_of
-                FROM transactions t
-                JOIN users u ON t.user_id = u.id
-                WHERE t.id = ?
-            `).get(req.params.id);
+                 FROM transactions t
+                 JOIN users u ON t.user_id = u.id
+                 WHERE t.id = $1`,
+                [transactionId]
+            );
+
+            const transaction = result.rows[0];
 
             if (!transaction) {
                 return res.status(404).json({
@@ -225,94 +238,107 @@ router.get(
                 });
             }
 
-            recordAudit(
+            transaction.id = Number(transaction.id);
+            transaction.user_id = Number(transaction.user_id);
+            transaction.amount = Number(transaction.amount) / 100;
+
+            await recordAudit(
                 req.currentUser.id,
                 'TRANSACTION_REFERENCE_VIEWED',
                 'transaction',
                 transaction.id
             );
 
-            res.json({
+            return res.json({
                 message: 'Transaction reference fetched successfully!',
                 transaction
             });
 
         } catch (error) {
-            console.error(error);
-            res.status(500).json({
+            console.error('Fetch transaction reference error:', error);
+            return res.status(500).json({
                 message: 'Unable to fetch transaction'
             });
         }
     }
 );
 
-// 6. Support executive: View all support cases
-// GET /api/support/cases
+// 6. SUPPORT EXECUTIVE: VIEW ALL SUPPORT CASES
 router.get(
     '/cases',
     authenticateToken,
     requireRole('support_executive'),
-    (req, res) => {
+    async (req, res) => {
         try {
-            const cases = db.prepare(`
-                SELECT
+            const result = await pool.query(
+                `SELECT
                     sc.*,
                     u.name AS customer_name,
                     u.email AS customer_email,
                     s.name AS assigned_support_name
-                FROM support_cases sc
-                JOIN users u ON sc.customer_id = u.id
-                LEFT JOIN users s ON sc.assigned_to = s.id
-                ORDER BY
+                 FROM support_cases sc
+                 JOIN users u ON sc.customer_id = u.id
+                 LEFT JOIN users s ON sc.assigned_to = s.id
+                 ORDER BY
                     CASE sc.priority
                         WHEN 'high' THEN 1
                         WHEN 'medium' THEN 2
                         ELSE 3
                     END,
-                    sc.created_at DESC
-            `).all();
+                    sc.created_at DESC`
+            );
 
-            recordAudit(
+            await recordAudit(
                 req.currentUser.id,
                 'SUPPORT_CASE_LIST_VIEWED',
                 'support_case',
                 null
             );
 
-            res.json({
+            return res.json({
                 message: 'Support cases fetched successfully!',
-                count: cases.length,
-                cases
+                count: result.rows.length,
+                cases: result.rows
             });
 
         } catch (error) {
-            console.error(error);
-            res.status(500).json({
+            console.error('Fetch support cases error:', error);
+            return res.status(500).json({
                 message: 'Unable to fetch support cases'
             });
         }
     }
 );
 
-// 7. Support executive: View one support case
-// GET /api/support/cases/:id
+// 7. SUPPORT EXECUTIVE: VIEW ONE SUPPORT CASE
 router.get(
     '/cases/:id',
     authenticateToken,
     requireRole('support_executive'),
-    (req, res) => {
+    async (req, res) => {
         try {
-            const caseDetails = db.prepare(`
-                SELECT
+            const caseId = Number(req.params.id);
+
+            if (!Number.isInteger(caseId) || caseId <= 0) {
+                return res.status(400).json({
+                    message: 'Invalid support case ID'
+                });
+            }
+
+            const result = await pool.query(
+                `SELECT
                     sc.*,
                     u.name AS customer_name,
                     u.email AS customer_email,
                     s.name AS assigned_support_name
-                FROM support_cases sc
-                JOIN users u ON sc.customer_id = u.id
-                LEFT JOIN users s ON sc.assigned_to = s.id
-                WHERE sc.id = ?
-            `).get(req.params.id);
+                 FROM support_cases sc
+                 JOIN users u ON sc.customer_id = u.id
+                 LEFT JOIN users s ON sc.assigned_to = s.id
+                 WHERE sc.id = $1`,
+                [caseId]
+            );
+
+            const caseDetails = result.rows[0];
 
             if (!caseDetails) {
                 return res.status(404).json({
@@ -320,35 +346,35 @@ router.get(
                 });
             }
 
-            recordAudit(
+            await recordAudit(
                 req.currentUser.id,
                 'SUPPORT_CASE_VIEWED',
                 'support_case',
-                caseDetails.id
+                caseId
             );
 
-            res.json({
+            return res.json({
                 message: 'Support case fetched successfully!',
                 supportCase: caseDetails
             });
 
         } catch (error) {
-            console.error(error);
-            res.status(500).json({
+            console.error('Fetch support case error:', error);
+            return res.status(500).json({
                 message: 'Unable to fetch support case'
             });
         }
     }
 );
 
-// 8. Support executive: Update case status
-// PUT /api/support/cases/:id/status
+// 8. SUPPORT EXECUTIVE: UPDATE CASE STATUS
 router.put(
     '/cases/:id/status',
     authenticateToken,
     requireRole('support_executive'),
-    (req, res) => {
+    async (req, res) => {
         try {
+            const caseId = Number(req.params.id);
             const { status } = req.body;
 
             const allowedStatuses = [
@@ -358,54 +384,51 @@ router.put(
                 'closed'
             ];
 
+            if (!Number.isInteger(caseId) || caseId <= 0) {
+                return res.status(400).json({
+                    message: 'Invalid support case ID'
+                });
+            }
+
             if (!allowedStatuses.includes(status)) {
                 return res.status(400).json({
                     message: 'Invalid status'
                 });
             }
 
-            const existingCase = db.prepare(`
-                SELECT id
-                FROM support_cases
-                WHERE id = ?
-            `).get(req.params.id);
+            const result = await pool.query(
+                `UPDATE support_cases
+                 SET status = $1,
+                     assigned_to = $2,
+                     updated_at = CURRENT_TIMESTAMP
+                 WHERE id = $3
+                 RETURNING id`,
+                [status, req.currentUser.id, caseId]
+            );
 
-            if (!existingCase) {
+            if (result.rowCount === 0) {
                 return res.status(404).json({
                     message: 'Support case not found'
                 });
             }
 
-            db.prepare(`
-                UPDATE support_cases
-                SET
-                    status = ?,
-                    assigned_to = ?,
-                    updated_at = CURRENT_TIMESTAMP
-                WHERE id = ?
-            `).run(
-                status,
-                req.currentUser.id,
-                req.params.id
-            );
-
-            recordAudit(
+            await recordAudit(
                 req.currentUser.id,
                 'SUPPORT_CASE_STATUS_UPDATED',
                 'support_case',
-                req.params.id
+                caseId
             );
 
-            res.json({
+            return res.json({
                 message: 'Support case status updated successfully!',
-                caseId: Number(req.params.id),
+                caseId,
                 status,
                 assignedTo: req.currentUser.id
             });
 
         } catch (error) {
-            console.error(error);
-            res.status(500).json({
+            console.error('Update support case error:', error);
+            return res.status(500).json({
                 message: 'Unable to update support case'
             });
         }

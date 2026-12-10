@@ -1,42 +1,34 @@
+
 const jwt = require('jsonwebtoken');
 
-// Authentication Middleware
-const authenticateToken = (req, res, next) => {
-    try {
-        const authHeader = req.headers['authorization'];
+function authenticateToken(req, res, next) {
+    const authHeader = req.headers['authorization'];
+    const token = authHeader && authHeader.split(' ')[1];
 
-        // Check whether token exists
-        const token = authHeader && authHeader.split(' ')[1];
+    if (!token) {
+        return res.status(401).json({
+            message: 'Access token required'
+        });
+    }
 
-        if (!token) {
-            return res.status(401).json({
-                message: 'Access denied. No token provided.'
+    if (!process.env.JWT_SECRET) {
+        console.error('JWT_SECRET is not configured');
+
+        return res.status(500).json({
+            message: 'Authentication configuration error'
+        });
+    }
+
+    jwt.verify(token, process.env.JWT_SECRET, (err, user) => {
+        if (err) {
+            return res.status(403).json({
+                message: 'Invalid or expired token'
             });
         }
 
-        // Verify JWT token
-        jwt.verify(
-            token,
-            process.env.JWT_SECRET || 'fintrack_secret_key',
-            (err, user) => {
-                if (err) {
-                    return res.status(403).json({
-                        message: 'Invalid or expired token'
-                    });
-                }
-
-                req.user = user;
-                next();
-            }
-        );
-
-    } catch (error) {
-        console.error('Authentication error:', error);
-
-        res.status(500).json({
-            message: 'Authentication failed'
-        });
-    }
-};
+        req.user = user;
+        next();
+    });
+}
 
 module.exports = authenticateToken;

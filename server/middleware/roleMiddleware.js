@@ -1,24 +1,27 @@
 
-const db = require('../database');
+const pool = require('../database-pg');
 
 function requireRole(...allowedRoles) {
-    return (req, res, next) => {
+    return async (req, res, next) => {
         try {
-            const user = db.prepare(`
-                SELECT id, name, email, role
-                FROM users
-                WHERE id = ?
-            `).get(req.user.id);
+            const result = await pool.query(
+                `SELECT id, name, email, role
+                 FROM users
+                 WHERE id = $1`,
+                [Number(req.user.id)]
+            );
+
+            const user = result.rows[0];
 
             if (!user) {
-                return res.status(401).json({
-                    message: 'User not found'
+                return res.status(404).json({
+                    message: 'User not found.'
                 });
             }
 
             if (!allowedRoles.includes(user.role)) {
                 return res.status(403).json({
-                    message: 'Access denied. Insufficient permissions.'
+                    message: 'Access denied.'
                 });
             }
 
@@ -26,9 +29,9 @@ function requireRole(...allowedRoles) {
             next();
 
         } catch (error) {
-            console.error('Role verification error:', error);
-            res.status(500).json({
-                message: 'Role verification failed'
+            console.error('Role middleware error:', error);
+            return res.status(500).json({
+                message: 'Server error while checking user role.'
             });
         }
     };

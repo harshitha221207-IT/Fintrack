@@ -2,94 +2,118 @@
 const express = require('express');
 const bcrypt = require('bcryptjs');
 const jwt = require('jsonwebtoken');
-const db = require('../database');
+const pool = require('../database-pg');
 const authenticateToken = require('../middleware/authMiddleware');
 
 const router = express.Router();
 
-// ==========================================
-// USER REGISTRATION API
-// ==========================================
+// USER REGISTRATION
 router.post('/register', async (req, res) => {
+    const { name, email, password } = req.body;
+
+    if (!name || !email || !password) {
+        return res.status(400).json({
+            message: 'All fields are required'
+        });
+    }
+
+    if (typeof name !== 'string' ||
+        typeof email !== 'string' ||
+        typeof password !== 'string') {
+        return res.status(400).json({
+            message: 'Invalid input'
+        });
+    }
+
+    if (password.length < 8) {
+        return res.status(400).json({
+            message: 'Password must contain at least 8 characters'
+        });
+    }
+
+    const normalizedEmail = email.toLowerCase().trim();
+
+    if (!normalizedEmail || !name.trim()) {
+        return res.status(400).json({
+            message: 'Name and email cannot be empty'
+        });
+    }
+
+    let client;
+    let transactionStarted = false;
+
     try {
-        const { name, email, password } = req.body;
+        const hashedPassword = await bcrypt.hash(password, 10);
 
-        // Validate input
-        if (!name || !email || !password) {
-            return res.status(400).json({
-                message: 'All fields are required'
-            });
+        client = await pool.connect();
+
+        await client.query('BEGIN');
+        transactionStarted = true;
+
+        const result = await client.query(
+            `INSERT INTO users (name, email, password)
+             VALUES ($1, $2, $3)
+             RETURNING id`,
+            [name.trim(), normalizedEmail, hashedPassword]
+        );
+
+        const userId = Number(result.rows[0].id);
+
+        await client.query(
+            `INSERT INTO wallets (user_id, balance)
+             VALUES ($1, 0)`,
+            [userId]
+        );
+
+        await client.query('COMMIT');
+        transactionStarted = false;
+
+        return res.status(201).json({
+            message: 'Registration successful!',
+            userId
+        });
+
+    } catch (error) {
+        if (client && transactionStarted) {
+            await client.query('ROLLBACK');
         }
 
-        if (password.length < 8) {
-            return res.status(400).json({
-                message: 'Password must contain at least 8 characters'
-            });
-        }
-
-        // Check if email already exists
-        const existingUser = db.prepare(
-            'SELECT id FROM users WHERE email = ?'
-        ).get(email.toLowerCase().trim());
-
-        if (existingUser) {
+        if (error.code === '23505') {
             return res.status(409).json({
                 message: 'Email already registered'
             });
         }
 
-        // Hash password
-        const hashedPassword = await bcrypt.hash(password, 10);
-
-        // Save user
-        const result = db.prepare(`
-            INSERT INTO users (name, email, password)
-            VALUES (?, ?, ?)
-        `).run(
-            name.trim(),
-            email.toLowerCase().trim(),
-            hashedPassword
-        );
-
-        // Create wallet for the new user
-        db.prepare(`
-            INSERT INTO wallets (user_id, balance)
-            VALUES (?, 0)
-        `).run(result.lastInsertRowid);
-
-        res.status(201).json({
-            message: 'Registration successful!',
-            userId: result.lastInsertRowid
-        });
-
-    } catch (error) {
         console.error('Registration error:', error);
 
-        res.status(500).json({
+        return res.status(500).json({
             message: 'Something went wrong during registration'
         });
+
+    } finally {
+        if (client) client.release();
     }
 });
 
-
-// ==========================================
-// USER LOGIN API
-// ==========================================
+// USER LOGIN
 router.post('/login', async (req, res) => {
     try {
         const { email, password } = req.body;
 
-        // Validate input
         if (!email || !password) {
             return res.status(400).json({
                 message: 'Email and password are required'
             });
         }
 
-        // Find user
-        const user = db.prepare(
-            'SELECT * FROM users WHERE email = ?'
-        ).get(email.toLowerCase().trim());
+        const result = await pool.query(
+            `SELECT id, name, email, password, role
+             FROM users
+             WHERE email = $1`,
+            [email.toLowerCase().trim()]
+        );
+
+        const user = result.rows[0];
 
         if (!user) {
             return res.status(401).json({
@@ -97,7 +121,6 @@ router.post('/login', async (req, res) => {
             });
         }
 
-        // Compare password
         const isPasswordValid = await bcrypt.compare(
             password,
             user.password
@@ -109,22 +132,27 @@ router.post('/login', async (req, res) => {
             });
         }
 
-        // Generate JWT token
+        if (!process.env.JWT_SECRET) {
+            throw new Error('JWT_SECRET is not configured');
+        }
+
+        const userId = Number(user.id);
+
         const token = jwt.sign(
             {
-                id: user.id,
+                id: userId,
                 email: user.email,
                 role: user.role || 'customer'
             },
-            process.env.JWT_SECRET || 'fintrack_secret_key',
+            process.env.JWT_SECRET,
             { expiresIn: '1d' }
         );
 
-        res.status(200).json({
+        return res.status(200).json({
             message: 'Login successful!',
-            token: token,
+            token,
             user: {
-                id: user.id,
+                id: userId,
                 name: user.name,
                 email: user.email,
                 role: user.role || 'customer'
@@ -134,21 +162,23 @@ router.post('/login', async (req, res) => {
     } catch (error) {
         console.error('Login error:', error);
 
-        res.status(500).json({
+        return res.status(500).json({
             message: 'Something went wrong during login'
         });
     }
 });
 
-
-// ==========================================
-// PROTECTED USER PROFILE API
-// ==========================================
-router.get('/profile', authenticateToken, (req, res) => {
+// USER PROFILE
+router.get('/profile', authenticateToken, async (req, res) => {
     try {
-        const user = db.prepare(
-            'SELECT id, name, email, role FROM users WHERE id = ?'
-        ).get(req.user.id);
+        const result = await pool.query(
+            `SELECT id, name, email, role
+             FROM users
+             WHERE id = $1`,
+            [req.user.id]
+        );
+
+        const user = result.rows[0];
 
         if (!user) {
             return res.status(404).json({
@@ -156,10 +186,10 @@ router.get('/profile', authenticateToken, (req, res) => {
             });
         }
 
-        res.status(200).json({
+        return res.status(200).json({
             message: 'Profile fetched successfully!',
             user: {
-                id: user.id,
+                id: Number(user.id),
                 name: user.name,
                 email: user.email,
                 role: user.role || 'customer'
@@ -169,7 +199,7 @@ router.get('/profile', authenticateToken, (req, res) => {
     } catch (error) {
         console.error('Profile error:', error);
 
-        res.status(500).json({
+        return res.status(500).json({
             message: 'Something went wrong while fetching profile'
         });
     }

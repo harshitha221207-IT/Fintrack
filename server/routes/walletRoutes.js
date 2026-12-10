@@ -1,7 +1,7 @@
 
 const express = require('express');
 const router = express.Router();
-const db = require('../database');
+const pool = require('../database-pg');
 const authenticateToken = require('../middleware/authMiddleware');
 
 const {
@@ -9,14 +9,17 @@ const {
     recordAudit
 } = require('../utils/securityLogger');
 
-// GET Wallet Details
-router.get('/', authenticateToken, (req, res) => {
+// GET WALLET DETAILS
+router.get('/', authenticateToken, async (req, res) => {
     try {
-        const wallet = db.prepare(`
-            SELECT id, user_id, balance, currency, created_at
-            FROM wallets
-            WHERE user_id = ?
-        `).get(req.user.id);
+        const result = await pool.query(
+            `SELECT id, user_id, balance, currency, created_at
+             FROM wallets
+             WHERE user_id = $1`,
+            [req.user.id]
+        );
+
+        const wallet = result.rows[0];
 
         if (!wallet) {
             return res.status(404).json({
@@ -24,12 +27,13 @@ router.get('/', authenticateToken, (req, res) => {
             });
         }
 
+        wallet.id = Number(wallet.id);
+        wallet.user_id = Number(wallet.user_id);
+        wallet.balance = Number(wallet.balance) / 100;
+
         res.json({
             message: 'Wallet details fetched successfully!',
-            wallet: {
-                ...wallet,
-                balance: wallet.balance / 100
-            }
+            wallet
         });
 
     } catch (error) {
@@ -40,8 +44,12 @@ router.get('/', authenticateToken, (req, res) => {
     }
 });
 
-// POST Add Simulated Funds
-router.post('/fund', authenticateToken, (req, res) => {
+
+// POST ADD SIMULATED FUNDS
+router.post('/fund', authenticateToken, async (req, res) => {
+    const client = await pool.connect();
+    let inTransaction = false;
+
     try {
         const { amount } = req.body;
         const userId = req.user.id;
@@ -65,82 +73,77 @@ router.post('/fund', authenticateToken, (req, res) => {
             });
         }
 
-        const fundWallet = db.transaction(() => {
+        await client.query('BEGIN');
+        inTransaction = true;
 
-            const wallet = db.prepare(`
-                SELECT id, balance
-                FROM wallets
-                WHERE user_id = ?
-            `).get(userId);
+        const walletResult = await client.query(
+            `SELECT id, balance
+             FROM wallets
+             WHERE user_id = $1
+             FOR UPDATE`,
+            [userId]
+        );
 
-            if (!wallet) {
-                throw new Error('WALLET_NOT_FOUND');
-            }
+        const wallet = walletResult.rows[0];
 
-            const newBalance = wallet.balance + amountInPaise;
+        if (!wallet) {
+            throw new Error('WALLET_NOT_FOUND');
+        }
 
-            if (!Number.isSafeInteger(newBalance)) {
-                throw new Error('BALANCE_LIMIT_EXCEEDED');
-            }
+        const newBalance = Number(wallet.balance) + amountInPaise;
 
-            // Update wallet balance
-            db.prepare(`
-                UPDATE wallets
-                SET balance = ?
-                WHERE id = ?
-            `).run(newBalance, wallet.id);
+        if (!Number.isSafeInteger(newBalance)) {
+            throw new Error('BALANCE_LIMIT_EXCEEDED');
+        }
 
-            // Create income transaction
-            const transactionResult = db.prepare(`
-                INSERT INTO transactions
-                (user_id, type, category, amount, description)
-                VALUES (?, 'Income', 'Wallet Funding', ?, ?)
-            `).run(
-                userId,
-                amountInPaise,
-                'Simulated wallet funding'
-            );
+        await client.query(
+            `UPDATE wallets
+             SET balance = $1
+             WHERE id = $2`,
+            [newBalance, wallet.id]
+        );
 
-            const transactionId = transactionResult.lastInsertRowid;
+        const transactionResult = await client.query(
+            `INSERT INTO transactions
+             (user_id, type, category, amount, description)
+             VALUES ($1, 'Income', 'Wallet Funding', $2, $3)
+             RETURNING id`,
+            [userId, amountInPaise, 'Simulated wallet funding']
+        );
 
-            // Create wallet ledger credit entry
-            db.prepare(`
-                INSERT INTO wallet_ledger
-                (wallet_id, transaction_id, entry_type,
-                 amount, balance_after, description)
-                VALUES (?, ?, 'credit', ?, ?, ?)
-            `).run(
+        const transactionId = Number(transactionResult.rows[0].id);
+
+        await client.query(
+            `INSERT INTO wallet_ledger
+             (wallet_id, transaction_id, entry_type,
+              amount, balance_after, description)
+             VALUES ($1, $2, 'credit', $3, $4, $5)`,
+            [
                 wallet.id,
                 transactionId,
                 amountInPaise,
                 newBalance,
                 'Simulated wallet funding'
-            );
+            ]
+        );
 
-            return {
-                transactionId,
-                newBalance
-            };
-        });
+        await client.query('COMMIT');
+        inTransaction = false;
 
-        // Execute wallet funding database transaction
-        const result = fundWallet();
-
-        // Security checks after successful funding
         let riskFlags = [];
 
         try {
-            riskFlags = checkTransactionRisk(
-                result.transactionId,
+            riskFlags = await checkTransactionRisk(
+                transactionId,
                 userId,
                 amountInPaise
             );
 
-            recordAudit(
+            await recordAudit(
                 userId,
                 'WALLET_FUNDED',
                 'transaction',
-                result.transactionId
+                transactionId
             );
 
         } catch (securityError) {
@@ -149,15 +152,18 @@ router.post('/fund', authenticateToken, (req, res) => {
 
         res.status(201).json({
             message: 'Wallet funded successfully!',
-            transactionId: result.transactionId,
+            transactionId,
             amount: amountInPaise / 100,
-            balance: result.newBalance / 100,
+            balance: newBalance / 100,
             currency: 'INR',
             riskFlags,
             flagged: riskFlags.length > 0
         });
 
     } catch (error) {
+        if (inTransaction) {
+            await client.query('ROLLBACK');
+        }
 
         if (error.message === 'WALLET_NOT_FOUND') {
             return res.status(404).json({
@@ -176,16 +182,22 @@ router.post('/fund', authenticateToken, (req, res) => {
         res.status(500).json({
             message: 'Unable to add funds to wallet'
         });
+
+    } finally {
+        client.release();
     }
 });
 
-// POST Record Personal Expense
-router.post('/expense', authenticateToken, (req, res) => {
+
+// POST RECORD PERSONAL EXPENSE
+router.post('/expense', authenticateToken, async (req, res) => {
+    const client = await pool.connect();
+    let inTransaction = false;
+
     try {
         const { amount, category, description } = req.body;
         const userId = req.user.id;
 
-        // Validate expense details
         if (
             typeof amount !== 'number' ||
             !Number.isFinite(amount) ||
@@ -227,106 +239,110 @@ router.post('/expense', authenticateToken, (req, res) => {
             });
         }
 
-        // Perform all financial updates atomically
-        const recordExpense = db.transaction(() => {
+        await client.query('BEGIN');
+        inTransaction = true;
 
-            const wallet = db.prepare(`
-                SELECT id, balance
-                FROM wallets
-                WHERE user_id = ?
-            `).get(userId);
+        const walletResult = await client.query(
+            `SELECT id, balance
+             FROM wallets
+             WHERE user_id = $1
+             FOR UPDATE`,
+            [userId]
+        );
 
-            if (!wallet) {
-                throw new Error('WALLET_NOT_FOUND');
-            }
+        const wallet = walletResult.rows[0];
 
-            if (wallet.balance < amountInPaise) {
-                throw new Error('INSUFFICIENT_BALANCE');
-            }
+        if (!wallet) {
+            throw new Error('WALLET_NOT_FOUND');
+        }
 
-            const newBalance = wallet.balance - amountInPaise;
+        const currentBalance = Number(wallet.balance);
 
-            // Create expense transaction
-            const transactionResult = db.prepare(`
-                INSERT INTO transactions
-                (user_id, type, category, amount, description)
-                VALUES (?, 'Expense', ?, ?, ?)
-            `).run(
+        if (currentBalance < amountInPaise) {
+            throw new Error('INSUFFICIENT_BALANCE');
+        }
+
+        const newBalance = currentBalance - amountInPaise;
+
+        const transactionResult = await client.query(
+            `INSERT INTO transactions
+             (user_id, type, category, amount, description)
+             VALUES ($1, 'Expense', $2, $3, $4)
+             RETURNING id, created_at`,
+            [
                 userId,
                 expenseCategory,
                 amountInPaise,
                 expenseDescription
-            );
+            ]
+        );
 
-            const transactionId = transactionResult.lastInsertRowid;
+        const transactionId = Number(transactionResult.rows[0].id);
 
-            // Deduct amount from wallet
-            db.prepare(`
-                UPDATE wallets
-                SET balance = ?
-                WHERE id = ?
-            `).run(newBalance, wallet.id);
+        await client.query(
+            `UPDATE wallets
+             SET balance = $1
+             WHERE id = $2`,
+            [newBalance, wallet.id]
+        );
 
-            // Create wallet ledger debit entry
-            db.prepare(`
-                INSERT INTO wallet_ledger
-                (wallet_id, transaction_id, entry_type,
-                 amount, balance_after, description)
-                VALUES (?, ?, 'debit', ?, ?, ?)
-            `).run(
+        await client.query(
+            `INSERT INTO wallet_ledger
+             (wallet_id, transaction_id, entry_type,
+              amount, balance_after, description)
+             VALUES ($1, $2, 'debit', $3, $4, $5)`,
+            [
                 wallet.id,
                 transactionId,
                 amountInPaise,
                 newBalance,
                 expenseDescription
-            );
+            ]
+        );
 
-            // Update matching monthly budget, if one exists
-            const transactionMonth = db.prepare(`
-                SELECT strftime('%Y-%m', created_at, 'localtime') AS month
-                FROM transactions
-                WHERE id = ?
-            `).get(transactionId);
+        const monthResult = await client.query(
+            `SELECT TO_CHAR(created_at, 'YYYY-MM') AS month
+             FROM transactions
+             WHERE id = $1`,
+            [transactionId]
+        );
 
-            if (transactionMonth?.month) {
-                db.prepare(`
-                    UPDATE budgets
-                    SET spent_minor_units =
-                        MAX(0, spent_minor_units + ?)
-                    WHERE user_id = ?
-                    AND month = ?
-                    AND category = ?
-                `).run(
+        const transactionMonth = monthResult.rows[0]?.month;
+
+        if (transactionMonth) {
+            await client.query(
+                `UPDATE budgets
+                 SET spent_minor_units =
+                     GREATEST(0, spent_minor_units + $1)
+                 WHERE user_id = $2
+                 AND month = $3
+                 AND category = $4`,
+                [
                     amountInPaise,
                     userId,
-                    transactionMonth.month,
+                    transactionMonth,
                     expenseCategory
-                );
-            }
+                ]
+            );
+        }
 
-            return {
-                transactionId,
-                newBalance
-            };
-        });
+        await client.query('COMMIT');
+        inTransaction = false;
 
-        const result = recordExpense();
-
-        // Security checks after successful expense
         let riskFlags = [];
 
         try {
-            riskFlags = checkTransactionRisk(
-                result.transactionId,
+            riskFlags = await checkTransactionRisk(
+                transactionId,
                 userId,
                 amountInPaise
             );
 
-            recordAudit(
+            await recordAudit(
                 userId,
                 'WALLET_EXPENSE_RECORDED',
                 'transaction',
-                result.transactionId
+                transactionId
             );
 
         } catch (securityError) {
@@ -335,16 +351,19 @@ router.post('/expense', authenticateToken, (req, res) => {
 
         res.status(201).json({
             message: 'Expense recorded successfully!',
-            transactionId: result.transactionId,
+            transactionId,
             amount: amountInPaise / 100,
             category: expenseCategory,
-            balance: result.newBalance / 100,
+            balance: newBalance / 100,
             currency: 'INR',
             riskFlags,
             flagged: riskFlags.length > 0
         });
 
     } catch (error) {
+        if (inTransaction) {
+            await client.query('ROLLBACK');
+        }
 
         if (error.message === 'WALLET_NOT_FOUND') {
             return res.status(404).json({
@@ -363,18 +382,24 @@ router.post('/expense', authenticateToken, (req, res) => {
         res.status(500).json({
             message: 'Unable to record expense'
         });
+
+    } finally {
+        client.release();
     }
 });
 
-// GET Wallet Ledger History
-router.get('/ledger', authenticateToken, (req, res) => {
-    try {
-        const userId = req.user.id;
 
-        const wallet = db.prepare(`
-            SELECT id FROM wallets
-            WHERE user_id = ?
-        `).get(userId);
+// GET WALLET LEDGER HISTORY
+router.get('/ledger', authenticateToken, async (req, res) => {
+    try {
+        const walletResult = await pool.query(
+            `SELECT id
+             FROM wallets
+             WHERE user_id = $1`,
+            [req.user.id]
+        );
+
+        const wallet = walletResult.rows[0];
 
         if (!wallet) {
             return res.status(404).json({
@@ -382,28 +407,28 @@ router.get('/ledger', authenticateToken, (req, res) => {
             });
         }
 
-        const entries = db.prepare(`
-            SELECT
-                id,
-                transaction_id,
-                entry_type,
-                amount,
-                balance_after,
-                description,
-                created_at
-            FROM wallet_ledger
-            WHERE wallet_id = ?
-            ORDER BY id DESC
-        `).all(wallet.id);
+        const result = await pool.query(
+            `SELECT id, transaction_id, entry_type,
+                    amount, balance_after, description, created_at
+             FROM wallet_ledger
+             WHERE wallet_id = $1
+             ORDER BY id DESC`,
+            [wallet.id]
+        );
+
+        const entries = result.rows.map(entry => ({
+            ...entry,
+            id: Number(entry.id),
+            transaction_id: entry.transaction_id === null
+                ? null : Number(entry.transaction_id),
+            amount: Number(entry.amount) / 100,
+            balance_after: Number(entry.balance_after) / 100
+        }));
 
         res.json({
             message: 'Wallet ledger fetched successfully!',
             count: entries.length,
-            entries: entries.map(entry => ({
-                ...entry,
-                amount: entry.amount / 100,
-                balance_after: entry.balance_after / 100
-            }))
+            entries
         });
 
     } catch (error) {
